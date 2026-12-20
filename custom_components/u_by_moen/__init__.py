@@ -65,7 +65,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         """Create a callback for a specific device."""
         async def device_update_callback(event: str, data: dict):
             """Handle device updates from Pusher."""
-            _LOGGER.info("Pusher event received for %s: event='%s', data=%s", serial_number, event, data)
+            if event == "client-debug":
+                return
+            _LOGGER.debug("Pusher event received for %s: event=%s", serial_number, event)
 
             # Parse the event data and update coordinator
             if event == "client-state-reported" and isinstance(data, dict):
@@ -100,14 +102,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         _LOGGER.info("Updated device %s from Pusher with: %s", serial_number, update_data)
                     else:
                         _LOGGER.debug("No recognized fields in event_type='%s', requesting full refresh", event_type)
-                        await coordinator.async_request_refresh()
+                        hass.async_create_task(coordinator.async_request_refresh())
                 else:
                     # Other event types (settings, debug, etc.) - just log them
                     _LOGGER.debug("Ignoring event_type='%s' (not a state update)", event_type)
             else:
                 # Unknown event, do a full refresh to be safe
                 _LOGGER.debug("Unknown event '%s', requesting full refresh", event)
-                await coordinator.async_request_refresh()
+                hass.async_create_task(coordinator.async_request_refresh())
 
         return device_update_callback
 
@@ -115,8 +117,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         channel_id = device_data.get("channel")
         if channel_id:
             callback = await create_device_update_callback(serial_number)
-            await api.subscribe_to_channel(channel_id, callback)
-            _LOGGER.info("Subscribed to updates for device %s", serial_number)
+            if await api.subscribe_to_channel(channel_id, callback):
+                _LOGGER.info("Subscribed to updates for device %s", serial_number)
+            else:
+                _LOGGER.warning("Subscription pending recovery for device %s", serial_number)
 
     return True
 
