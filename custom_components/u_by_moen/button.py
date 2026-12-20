@@ -4,6 +4,7 @@ import logging
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.const import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -37,6 +38,7 @@ async def async_setup_entry(
                     MoenPresetButton(coordinator, api, serial_number, position)
                 )
 
+    entities.append(MoenRecoveryTestButton(api, coordinator, entry.entry_id))
     async_add_entities(entities)
 
 
@@ -121,3 +123,39 @@ class MoenPresetButton(CoordinatorEntity, ButtonEntity):
             "ready_sounds_alert": preset.get("ready_sounds_alert"),
             "ready_pushes_notification": preset.get("ready_pushes_notification"),
         }
+
+
+class MoenRecoveryTestButton(ButtonEntity):
+    """Diagnostic test of the live control connection."""
+
+    _attr_name = "Moen Test Connection Recovery"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:connection"
+
+    def __init__(self, api, coordinator, entry_id):
+        self._api = api
+        self._coordinator = coordinator
+        self._attr_unique_id = f"{entry_id}_recovery_test"
+        self._result = {}
+
+    @property
+    def extra_state_attributes(self):
+        return self._result
+
+    async def async_press(self):
+        await self._coordinator.async_request_refresh()
+        devices = self._coordinator.data
+        if not devices or not self._coordinator.last_update_success:
+            raise HomeAssistantError("Cannot verify shower state")
+        # The existing power entities use the device mode field.
+        if any(str(device.get("mode", "")).lower() != "off"
+               for device in devices.values()):
+            raise HomeAssistantError("Both showers must be off before testing")
+        try:
+            elapsed = await self._api.test_connection_recovery()
+            self._result = {"result": "passed", "recovery_seconds": elapsed}
+        except MoenApiError as err:
+            self._result = {"result": "failed", "reason": str(err)}
+            raise HomeAssistantError(str(err)) from err
+        finally:
+            self.async_write_ha_state()
