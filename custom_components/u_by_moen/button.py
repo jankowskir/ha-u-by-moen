@@ -7,6 +7,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from homeassistant.exceptions import HomeAssistantError
+from .api import MoenApiError
 from .const import DOMAIN, ATTR_PRESETS
 from .coordinator import MoenDataUpdateCoordinator
 
@@ -89,7 +91,10 @@ class MoenPresetButton(CoordinatorEntity, ButtonEntity):
             self._preset_position,
             self._serial_number,
         )
-        await self._api.activate_preset(self._serial_number, self._preset_position)
+        try:
+            await self._api.activate_preset(self._serial_number, self._preset_position)
+        except MoenApiError as err:
+            raise HomeAssistantError(str(err)) from err
         # State will update via Pusher client-state-reported event
 
     def _get_preset_data(self) -> dict:
