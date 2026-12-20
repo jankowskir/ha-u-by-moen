@@ -8,7 +8,7 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import UnitOfTemperature, UnitOfTime
+from homeassistant.const import UnitOfTemperature, UnitOfTime, EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -50,6 +50,7 @@ async def async_setup_entry(
             ]
         )
 
+    entities.append(MoenConnectionSensor(hass.data[DOMAIN][entry.entry_id]["api"], entry.entry_id))
     async_add_entities(entities)
 
 
@@ -243,3 +244,21 @@ class MoenFirmwareSensor(MoenSensorBase):
         """Return the state of the sensor."""
         device_data = self.coordinator.data[self._serial_number]
         return device_data.get(ATTR_FIRMWARE)
+
+
+class MoenConnectionSensor(SensorEntity):
+    """Account-wide Pusher connection health (polled locally)."""
+
+    _attr_name = "Moen Control Connection"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:connection"
+    _attr_should_poll = True
+
+    def __init__(self, api, entry_id):
+        self._api = api
+        self._attr_unique_id = f"{entry_id}_pusher_connection"
+
+    async def async_update(self):
+        health = self._api.connection_health
+        self._attr_native_value = ("connected" if health["connected"] and health["confirmed_subscriptions"] == health["expected_subscriptions"] else "recovering")
+        self._attr_extra_state_attributes = health
