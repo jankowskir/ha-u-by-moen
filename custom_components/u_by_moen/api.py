@@ -77,6 +77,18 @@ class MoenApi:
         self._activity_timeout = DEFAULT_ACTIVITY_TIMEOUT
         self._last_activity = time.monotonic()
         self._fatal_error = False
+        self._connection_count = 0
+        self._connected_since = None
+
+    @property
+    def connection_health(self):
+        return {
+            "connected": self.connected,
+            "confirmed_subscriptions": sum(self._subscribed_channels.values()),
+            "expected_subscriptions": len(self._channel_callbacks),
+            "reconnect_count": max(0, self._connection_count - 1),
+            "uptime_seconds": int(time.monotonic() - self._connected_since) if self.connected and self._connected_since is not None else 0,
+        }
 
     async def authenticate(self) -> str:
         """Authenticate with the Moen API and return the token."""
@@ -296,10 +308,13 @@ class MoenApi:
                     await self._teardown_ws()
                     return False
 
-            for channel_id in self._channel_callbacks:
+            for channel_id in list(self._channel_callbacks):
                 if not await self._wait_for_subscription(f"{PUSHER_CHANNEL_PREFIX}{channel_id}"):
                     await self._teardown_ws()
                     return False
+            if self.connected:
+                self._connection_count += 1
+                self._connected_since = time.monotonic()
             return self.connected
 
     async def _teardown_ws(self) -> None:
