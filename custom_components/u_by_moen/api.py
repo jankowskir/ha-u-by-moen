@@ -90,6 +90,29 @@ class MoenApi:
             "uptime_seconds": int(time.monotonic() - self._connected_since) if self.connected and self._connected_since is not None else 0,
         }
 
+    async def test_connection_recovery(self):
+        """Close only the live socket and observe automatic recovery."""
+        if not self.connected or not self._channel_callbacks:
+            raise MoenApiError("Connection must be healthy before testing")
+        if getattr(self, "_recovery_test_running", False):
+            raise MoenApiError("Recovery test already running")
+        self._recovery_test_running = True
+        started = time.monotonic()
+        count = self._connection_count
+        try:
+            await self._ws.close()
+            while time.monotonic() - started < 90:
+                if (self._connection_count > count and self.connected
+                        and all(self._subscribed_channels.get(channel, False)
+                                for channel in self._channel_callbacks)):
+                    elapsed = round(time.monotonic() - started, 2)
+                    _LOGGER.warning("Moen recovery test passed in %.2f seconds", elapsed)
+                    return elapsed
+                await asyncio.sleep(0.25)
+            raise MoenApiError("Automatic recovery not confirmed within 90 seconds")
+        finally:
+            self._recovery_test_running = False
+
     async def authenticate(self) -> str:
         """Authenticate with the Moen API and return the token."""
         url = f"{API_BASE_URL}{API_AUTHENTICATE}"
