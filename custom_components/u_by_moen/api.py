@@ -27,12 +27,12 @@ PUSHER_ERROR_IMMEDIATE = range(4200, 4300)
 DEFAULT_ACTIVITY_TIMEOUT = 120
 # Pusher can advertise a very long activity_timeout. Cap it so a half-open
 # socket is still detected within a couple of minutes.
-MAX_ACTIVITY_TIMEOUT = 120
+MAX_ACTIVITY_TIMEOUT = 30
 MIN_ACTIVITY_TIMEOUT = 30
 # How long to wait for any inbound frame after our ping before declaring the
 # connection dead.
 PONG_TIMEOUT = 30
-IDLE_CHECK_INTERVAL = 10
+IDLE_CHECK_INTERVAL = 5
 SOCKET_READY_TIMEOUT = 20
 RECONNECT_DELAY_MIN = 2
 RECONNECT_DELAY_MAX = 300
@@ -96,7 +96,7 @@ class MoenApi:
                 return self._token
 
         except aiohttp.ClientError as err:
-            raise MoenAuthError(f"Authentication failed: {err}") from err
+            raise MoenAuthError("Authentication failed") from err
 
     async def get_pusher_credentials(self) -> Dict[str, str]:
         """Get Pusher credentials for WebSocket connection."""
@@ -151,7 +151,7 @@ class MoenApi:
         except aiohttp.ClientError as err:
             raise MoenApiError(f"Failed to get devices: {err}") from err
 
-    async def get_device_details(self, serial_number: str) -> Dict[str, Any]:
+    async def get_device_details(self, serial_number: str, _retry: bool = True) -> Dict[str, Any]:
         """Get detailed information for a specific device."""
         if not self._token:
             await self.authenticate()
@@ -166,10 +166,15 @@ class MoenApi:
                 _LOGGER.debug("Got device details for %s", serial_number)
                 return device_data
 
+        except aiohttp.ClientResponseError as err:
+            if err.status == 401 and _retry:
+                await self.authenticate()
+                return await self.get_device_details(serial_number, _retry=False)
+            raise MoenApiError(f"Failed to get device details: {err.status}") from err
         except aiohttp.ClientError as err:
-            raise MoenApiError(f"Failed to get device details: {err}") from err
+            raise MoenApiError("Failed to get device details") from err
 
-    async def get_pusher_auth(self, channel_name: str) -> str:
+    async def get_pusher_auth(self, channel_name: str, _retry: bool = True) -> str:
         """Get Pusher authentication for private channel."""
         if not self._token:
             await self.authenticate()
@@ -191,6 +196,12 @@ class MoenApi:
                 auth_data = await response.json()
                 return auth_data.get("auth", "")
 
+        except aiohttp.ClientResponseError as err:
+            if err.status == 401 and _retry:
+                await self.authenticate()
+                return await self.get_pusher_auth(channel_name, _retry=False)
+            _LOGGER.error("Failed to get Pusher auth: HTTP %s", err.status)
+            return ""
         except aiohttp.ClientError as err:
             _LOGGER.error("Failed to get Pusher auth: %s", err)
             return ""
@@ -246,7 +257,7 @@ class MoenApi:
             self._socket_ready.clear()
 
             try:
-                self._ws = await self._session.ws_connect(ws_url)
+                self._ws = await self._session.ws_connect(ws_url, heartbeat=30)
             except Exception as err:
                 _LOGGER.error("Failed to connect to Pusher: %s", err)
                 return False
@@ -285,6 +296,10 @@ class MoenApi:
                     await self._teardown_ws()
                     return False
 
+            for channel_id in self._channel_callbacks:
+                if not await self._wait_for_subscription(f"{PUSHER_CHANNEL_PREFIX}{channel_id}"):
+                    await self._teardown_ws()
+                    return False
             return self.connected
 
     async def _teardown_ws(self) -> None:
@@ -514,7 +529,18 @@ class MoenApi:
             self._schedule_reconnect()
             return False
 
-        return await self._do_subscribe(channel_id, callback)
+        async with self._connect_lock:
+            if not self.connected:
+                self._schedule_reconnect()
+                return False
+            channel_name = f"{PUSHER_CHANNEL_PREFIX}{channel_id}"
+            if self._subscribed_channels.get(channel_name):
+                return True
+            if await self._do_subscribe(channel_id, callback) and await self._wait_for_subscription(channel_name):
+                return True
+            await self._teardown_ws()
+            self._schedule_reconnect()
+            return False
 
     async def _do_subscribe(self, channel_id: str, callback: Callable) -> bool:
         """Send the subscribe frame for a channel on the current socket."""
@@ -571,10 +597,9 @@ class MoenApi:
         """Send a control event to the device."""
         channel_name = f"{PUSHER_CHANNEL_PREFIX}{channel_id}"
 
-        if not self.connected or not self._should_run:
-            _LOGGER.warning("Pusher not connected; command '%s' was not sent", action)
+        if not await self._ensure_connected():
             self._schedule_reconnect()
-            return False
+            raise MoenApiError(f"Pusher unavailable; command {action} was not sent")
 
         ws = self._ws
         if channel_name not in self._subscribed_channels:
@@ -585,11 +610,10 @@ class MoenApi:
             if callback is not None:
                 await self._do_subscribe(channel_id, callback)
             if not await self._wait_for_subscription(channel_name):
-                _LOGGER.error("Not subscribed to channel %s", channel_name)
-                return False
+                raise MoenApiError("Pusher subscription not confirmed; command not sent")
 
         if not self._should_run or not self.connected or self._ws is not ws:
-            return False
+            raise MoenApiError("Pusher connection changed; command not sent")
 
         # Format matches the real Moen app: client-state-desired with type=control
         message = {
@@ -615,7 +639,7 @@ class MoenApi:
             _LOGGER.error("Failed to send control event: %s", err)
             if self._ws is ws and not ws.closed:
                 await ws.close()
-            return False
+            raise MoenApiError(f"Control transmission failed; delivery uncertain: {action}") from err
 
     async def set_shower_mode(
         self, serial_number: str, mode: str, preset: Optional[str] = None
@@ -625,8 +649,7 @@ class MoenApi:
         channel_id = device_details.get("channel")
 
         if not channel_id:
-            _LOGGER.error("No channel ID found for device %s", serial_number)
-            return
+            raise MoenApiError("No channel ID found for device")
 
         # Use the actual action names from the real app
         if mode == "on":
@@ -643,8 +666,7 @@ class MoenApi:
         channel_id = device_details.get("channel")
 
         if not channel_id:
-            _LOGGER.error("No channel ID found for device %s", serial_number)
-            return
+            raise MoenApiError("No channel ID found for device")
 
         active_preset = preset
         if active_preset is None:
@@ -676,8 +698,7 @@ class MoenApi:
         channel_id = device_details.get("channel")
 
         if not channel_id:
-            _LOGGER.error("No channel ID found for device %s", serial_number)
-            return
+            raise MoenApiError("No channel ID found for device")
 
         # Get preset details
         presets = device_details.get("presets", [])
@@ -688,8 +709,7 @@ class MoenApi:
                 break
 
         if not preset:
-            _LOGGER.error("Preset %d not found", preset_position)
-            return
+            raise MoenApiError(f"Preset {preset_position} not found")
 
         # Activate the preset by sending ONLY shower_set with all parameters.
         # The Moen app does NOT send shower_on after shower_set - shower_set alone
@@ -719,8 +739,7 @@ class MoenApi:
         channel_id = device_details.get("channel")
 
         if not channel_id:
-            _LOGGER.error("No channel ID found for device %s", serial_number)
-            return
+            raise MoenApiError("No channel ID found for device")
 
         await self.send_control_event(channel_id, "temperature_set", {"target_temperature": int(temperature)})
 
@@ -730,8 +749,7 @@ class MoenApi:
         channel_id = device_details.get("channel")
 
         if not channel_id:
-            _LOGGER.error("No channel ID found for device %s", serial_number)
-            return
+            raise MoenApiError("No channel ID found for device")
 
         # Get current outlet states and update the specific outlet
         outlets = device_details.get("outlets", [])
