@@ -59,5 +59,21 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
         await self.api._process_message(json.dumps({"event": "pusher_internal:subscription_succeeded", "channel": self.channel}))
         self.assertTrue(await self.api._wait_for_subscription(self.channel))
 
+    async def test_recovery_observes_new_connection(self):
+        self.api._channel_callbacks[self.channel] = MagicMock()
+        async def close_and_recover():
+            self.api._connection_count += 1
+        self.api._ws.close.side_effect = close_and_recover
+        elapsed = await self.api.test_connection_recovery()
+        self.assertGreaterEqual(elapsed, 0)
+        self.api._ws.close.assert_awaited_once()
+        self.api._ws.send_json.assert_not_awaited()
+
+    async def test_recovery_refuses_disconnected_socket(self):
+        self.api._running = False
+        with self.assertRaises(MoenApiError):
+            await self.api.test_connection_recovery()
+        self.api._ws.close.assert_not_awaited()
+
 if __name__ == "__main__":
     unittest.main()
