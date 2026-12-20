@@ -1,0 +1,13 @@
+name: Moen regression
+on: [push, pull_request]
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install aiohttp
+      - run: python -m compileall -q custom_components tests
+      - run: python -m unittest discover -s tests -p test_connection_reliability.py -v
